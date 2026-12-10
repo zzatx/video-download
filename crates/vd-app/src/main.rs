@@ -75,8 +75,11 @@ fn parse_engine(value: Option<&str>) -> EngineChoice {
 
 /// 读取已保存的站点凭据（`--credentials`）。
 fn saved_credentials(url: &str) -> Option<Credentials> {
+    let store = CredentialStore::new();
+    // 顺手把历史凭据（钥匙串 / 明文文件）迁到本地加密存储。
+    store.migrate();
     let site = Site::from_url(url);
-    let creds = CredentialStore::new().load(site.key());
+    let creds = store.load(site.key());
     match &creds {
         Some(creds) => eprintln!("使用已保存的 {} 凭据：{}", site.display(), creds.summary()),
         None => eprintln!("没有 {} 的已保存凭据，按游客身份解析", site.display()),

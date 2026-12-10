@@ -1,7 +1,12 @@
 use std::path::{Path, PathBuf};
 
+use aes_gcm::aead::{Aead, Payload};
+use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
+use crate::model::Site;
 use crate::{paths, Result, VdError};
 
 /// 系统钥匙串里的服务名。
@@ -108,10 +113,19 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// 凭据存储：优先系统钥匙串，失败时回退到 0600 权限的本地文件。
+/// 凭据存储：本地 AES-256-GCM 加密文件（权限 0600），不再写入系统钥匙串。
+///
+/// 主密钥是随机生成的 32 字节，保存在同目录的 `.master.key`（0600）。
+/// 每个站点的密钥由「主密钥 + 随机盐 + 站点名」派生，站点名同时作为 AAD，
+/// 因此把 A 站的文件改名成 B 站也无法解密。
 pub struct CredentialStore {
     dir: PathBuf,
 }
+
+/// 加密文件格式版本。
+const BLOB_VERSION: u8 = 1;
+const SALT_LEN: usize = 16;
+const NONCE_LEN: usize = 12;
 
 impl Default for CredentialStore {
     fn default() -> Self {
@@ -121,68 +135,108 @@ impl Default for CredentialStore {
 
 impl CredentialStore {
     pub fn new() -> Self {
-        Self {
-            dir: paths::app_data_dir().join("credentials"),
-        }
+        Self::with_dir(paths::app_data_dir().join("credentials"))
     }
 
-    fn file_path(&self, site: &str) -> PathBuf {
-        let safe: String = site
-            .chars()
+    /// 指定存储目录（测试用）。
+    pub fn with_dir(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
+    fn safe_name(site: &str) -> String {
+        site.chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
-            .collect();
-        self.dir.join(format!("{safe}.json"))
+            .collect()
+    }
+
+    /// 加密后的凭据文件。
+    fn enc_path(&self, site: &str) -> PathBuf {
+        self.dir.join(format!("{}.enc", Self::safe_name(site)))
+    }
+
+    /// 早期版本的明文凭据文件。
+    fn legacy_path(&self, site: &str) -> PathBuf {
+        self.dir.join(format!("{}.json", Self::safe_name(site)))
+    }
+
+    fn key_path(&self) -> PathBuf {
+        self.dir.join(".master.key")
+    }
+
+    /// 读取主密钥；不存在时不创建。
+    fn read_master_key(&self) -> Option<[u8; 32]> {
+        let data = std::fs::read(self.key_path()).ok()?;
+        if data.len() != 32 {
+            return None;
+        }
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&data);
+        Some(key)
+    }
+
+    fn load_or_create_master_key(&self) -> Result<[u8; 32]> {
+        if let Some(key) = self.read_master_key() {
+            return Ok(key);
+        }
+        paths::ensure_dir(&self.dir)?;
+        let mut key = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut key);
+        let path = self.key_path();
+        std::fs::write(&path, key)?;
+        restrict_permissions(&path)?;
+        Ok(key)
     }
 
     /// 读取某个站点的凭据。
     pub fn load(&self, site: &str) -> Option<Credentials> {
-        if let Some(creds) = keyring_load(site) {
-            return Some(creds);
-        }
-        let path = self.file_path(site);
-        let data = std::fs::read_to_string(path).ok()?;
-        serde_json::from_str(&data).ok()
+        let master = self.read_master_key()?;
+        let blob = std::fs::read(self.enc_path(site)).ok()?;
+        let plain = decrypt(site, &blob, &master).ok()?;
+        serde_json::from_slice(&plain).ok()
     }
 
-    /// 保存凭据。
+    /// 保存凭据：加密后写入本地文件。
     pub fn save(&self, creds: &Credentials) -> Result<()> {
-        let json = serde_json::to_string(creds)
+        let json = serde_json::to_vec(creds)
             .map_err(|e| VdError::other(format!("序列化凭据失败：{e}")))?;
 
-        if keyring_save(&creds.site, &json).is_ok() {
-            tracing::info!("{} 凭据已保存到系统钥匙串", creds.site);
-            // 钥匙串保存成功后，清理可能残留的明文文件。
-            let _ = std::fs::remove_file(self.file_path(&creds.site));
-            return Ok(());
-        }
-
         paths::ensure_dir(&self.dir)?;
-        let path = self.file_path(&creds.site);
-        std::fs::write(&path, &json)?;
+        let master = self.load_or_create_master_key()?;
+        let blob = encrypt(&creds.site, &json, &master)?;
+
+        let path = self.enc_path(&creds.site);
+        std::fs::write(&path, &blob)?;
         restrict_permissions(&path)?;
-        tracing::warn!(
-            "{} 凭据未能写入钥匙串，已保存到本地文件 {}（权限 0600）",
-            creds.site,
-            path.display()
-        );
+
+        // 顺手清掉旧格式与钥匙串里的残留。
+        let _ = std::fs::remove_file(self.legacy_path(&creds.site));
+        let _ = keyring_delete(&creds.site);
+
+        tracing::info!("{} 凭据已加密保存到 {}", creds.site, path.display());
         Ok(())
     }
 
     /// 清除某个站点的凭据。
     pub fn clear(&self, site: &str) -> Result<()> {
         let _ = keyring_delete(site);
-        let path = self.file_path(site);
-        if path.exists() {
-            std::fs::remove_file(path)?;
+        for path in [self.enc_path(site), self.legacy_path(site)] {
+            if path.exists() {
+                std::fs::remove_file(path)?;
+            }
         }
         Ok(())
     }
 
-    /// 把遗留的明文凭据文件迁进系统钥匙串（钥匙串可用时）。
+    /// 一次性迁移：把早期明文文件和系统钥匙串里的凭据都转成本地加密存储。
     ///
-    /// 早期版本或钥匙串暂时不可用时会回退到本地文件，这里在启动时补一次迁移，
-    /// 迁移成功后删除明文文件。
+    /// 迁移完成后删除旧数据，此后不再读写钥匙串。
     pub fn migrate(&self) {
+        self.migrate_legacy_files();
+        self.migrate_keychain();
+    }
+
+    /// 把早期的明文 JSON 凭据转成加密存储。
+    fn migrate_legacy_files(&self) {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return;
         };
@@ -191,17 +245,34 @@ impl CredentialStore {
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            let Ok(data) = std::fs::read_to_string(&path) else {
+            let Ok(data) = std::fs::read(&path) else {
                 continue;
             };
-            let Ok(creds) = serde_json::from_str::<Credentials>(&data) else {
+            let Ok(creds) = serde_json::from_slice::<Credentials>(&data) else {
                 continue;
             };
-            if keyring_load(&creds.site).is_none() && keyring_save(&creds.site, &data).is_err() {
+            if self.save(&creds).is_ok() {
+                let _ = std::fs::remove_file(&path);
+                tracing::info!("已将 {} 的明文凭据转为本地加密存储", creds.site);
+            }
+        }
+    }
+
+    /// 把系统钥匙串里的历史凭据迁到本地加密存储，并删除钥匙串条目。
+    fn migrate_keychain(&self) {
+        for site in [Site::Bilibili, Site::Douyin, Site::Youtube] {
+            let key = site.key();
+            if self.enc_path(key).exists() {
+                // 已经迁过，确保钥匙串里不留残留。
+                let _ = keyring_delete(key);
                 continue;
             }
-            tracing::info!("已将 {} 的明文凭据迁入系统钥匙串", creds.site);
-            let _ = std::fs::remove_file(&path);
+            let Some(creds) = keyring_load(key) else {
+                continue;
+            };
+            if self.save(&creds).is_ok() {
+                tracing::info!("已将 {key} 的凭据从系统钥匙串迁到本地加密存储");
+            }
         }
     }
 
@@ -214,6 +285,66 @@ impl CredentialStore {
         restrict_permissions(&path)?;
         Ok(path)
     }
+}
+
+/// 由主密钥、随机盐和站点名派生该站点的加密密钥。
+fn derive_key(master: &[u8; 32], salt: &[u8], site: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"video-download/credentials/v1");
+    hasher.update(master);
+    hasher.update(salt);
+    hasher.update(site.as_bytes());
+    hasher.finalize().into()
+}
+
+/// 加密：输出 `版本 | 盐 | nonce | 密文+认证标签`。
+fn encrypt(site: &str, plaintext: &[u8], master: &[u8; 32]) -> Result<Vec<u8>> {
+    let mut salt = [0u8; SALT_LEN];
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    rand::thread_rng().fill_bytes(&mut salt);
+    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+
+    let key = derive_key(master, &salt, site);
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
+    let ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: plaintext,
+                aad: site.as_bytes(),
+            },
+        )
+        .map_err(|_| VdError::other("加密凭据失败"))?;
+
+    let mut out = Vec::with_capacity(1 + SALT_LEN + NONCE_LEN + ciphertext.len());
+    out.push(BLOB_VERSION);
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
+}
+
+/// 解密并校验；站点名不匹配、文件被改动都会失败。
+fn decrypt(site: &str, blob: &[u8], master: &[u8; 32]) -> Result<Vec<u8>> {
+    let header = 1 + SALT_LEN + NONCE_LEN;
+    if blob.len() <= header || blob[0] != BLOB_VERSION {
+        return Err(VdError::other("凭据文件格式不受支持"));
+    }
+    let salt = &blob[1..1 + SALT_LEN];
+    let nonce_bytes = &blob[1 + SALT_LEN..header];
+    let ciphertext = &blob[header..];
+
+    let key = derive_key(master, salt, site);
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
+    cipher
+        .decrypt(
+            Nonce::from_slice(nonce_bytes),
+            Payload {
+                msg: ciphertext,
+                aad: site.as_bytes(),
+            },
+        )
+        .map_err(|_| VdError::other("解密凭据失败：密钥不匹配或文件已损坏"))
 }
 
 fn restrict_permissions(path: &Path) -> std::io::Result<()> {
@@ -231,6 +362,8 @@ fn restrict_permissions(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+// 系统钥匙串只用于把历史凭据迁出来，迁移后不再读写。
+
 fn keyring_entry(site: &str) -> Option<keyring::Entry> {
     keyring::Entry::new(KEYRING_SERVICE, site).ok()
 }
@@ -246,13 +379,6 @@ fn keyring_load(site: &str) -> Option<Credentials> {
     }
 }
 
-fn keyring_save(site: &str, json: &str) -> std::result::Result<(), ()> {
-    let entry = keyring_entry(site).ok_or(())?;
-    entry.set_password(json).map_err(|err| {
-        tracing::warn!("写入系统钥匙串失败（{site}），将回退到本地文件：{err}");
-    })
-}
-
 fn keyring_delete(site: &str) -> std::result::Result<(), ()> {
     let entry = keyring_entry(site).ok_or(())?;
     entry.delete_credential().map_err(|err| {
@@ -263,6 +389,17 @@ fn keyring_delete(site: &str) -> std::result::Result<(), ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir()
+            .join(format!("vd-auth-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn parses_cookie_string() {
@@ -286,32 +423,90 @@ mod tests {
         assert_eq!(line.split('\t').count(), 7);
     }
 
-    /// 凭据存储冒烟：保存 → 读取 → 写 Netscape 文件 → 清除。
-    ///
-    /// 默认忽略：会真的写入系统钥匙串（首次可能弹授权框），CI 不跑。
-    /// `cargo test -p vd-core -- --ignored credential_store_roundtrip --nocapture`
     #[test]
-    #[ignore = "会写入系统钥匙串"]
-    fn credential_store_roundtrip() {
-        let store = CredentialStore::new();
-        let site = "vd-selftest";
-        let _ = store.clear(site);
+    fn encrypt_decrypt_roundtrip() {
+        let master = [7u8; 32];
+        let plain = br#"{"site":"douyin","cookies":[["sessionid","abc"]]}"#;
+        let blob = encrypt("douyin", plain, &master).unwrap();
 
-        let creds = Credentials::from_cookie_string(site, "SESSDATA=selftest; bili_jct=xyz");
-        store.save(&creds).expect("保存凭据失败");
+        assert!(
+            !blob.windows(9).any(|w| w == b"sessionid"),
+            "密文里不应出现明文"
+        );
+        assert_eq!(decrypt("douyin", &blob, &master).unwrap(), plain.to_vec());
+    }
 
-        let loaded = store.load(site).expect("读取凭据失败");
-        assert_eq!(loaded.get("SESSDATA"), Some("selftest"));
-        assert_eq!(loaded.get("bili_jct"), Some("xyz"));
+    #[test]
+    fn wrong_site_or_key_cannot_decrypt() {
+        let master = [7u8; 32];
+        let blob = encrypt("douyin", b"secret", &master).unwrap();
 
-        let path = store
-            .write_cookie_file(&creds, ".bilibili.com")
-            .expect("写 Cookie 文件失败");
-        let text = std::fs::read_to_string(&path).expect("读 Cookie 文件失败");
-        assert!(text.contains("SESSDATA\tselftest"));
-        println!("凭据读写正常，Cookie 文件：{}", path.display());
+        assert!(
+            decrypt("bilibili", &blob, &master).is_err(),
+            "换成别的站点名必须解密失败"
+        );
+        assert!(
+            decrypt("douyin", &blob, &[9u8; 32]).is_err(),
+            "换主密钥必须解密失败"
+        );
+    }
 
-        store.clear(site).expect("清除凭据失败");
-        assert!(store.load(site).is_none(), "清除后仍能读到凭据");
+    #[test]
+    fn tampered_blob_fails() {
+        let master = [7u8; 32];
+        let mut blob = encrypt("douyin", b"secret payload", &master).unwrap();
+        let last = blob.len() - 1;
+        blob[last] ^= 0xff;
+
+        assert!(decrypt("douyin", &blob, &master).is_err(), "篡改后必须解密失败");
+    }
+
+    #[test]
+    fn store_roundtrip_writes_encrypted_file() {
+        let dir = temp_dir("store");
+        let store = CredentialStore::with_dir(dir.clone());
+        let creds = Credentials::from_cookie_string("douyin", "sessionid=abc; uid_tt=1");
+        store.save(&creds).unwrap();
+
+        let enc = store.enc_path("douyin");
+        assert!(enc.exists(), "应生成加密文件");
+        let raw = std::fs::read(&enc).unwrap();
+        assert!(
+            !raw.windows(9).any(|w| w == b"sessionid"),
+            "文件里不应有明文 Cookie"
+        );
+
+        let loaded = store.load("douyin").expect("应能读回");
+        assert_eq!(loaded.get("sessionid"), Some("abc"));
+        assert_eq!(loaded.get("uid_tt"), Some("1"));
+
+        store.clear("douyin").unwrap();
+        assert!(store.load("douyin").is_none(), "清除后不应再读到");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_legacy_plaintext_file() {
+        let dir = temp_dir("legacy");
+        let store = CredentialStore::with_dir(dir.clone());
+
+        let creds = Credentials::from_cookie_string("bilibili", "SESSDATA=zzz");
+        std::fs::write(
+            store.legacy_path("bilibili"),
+            serde_json::to_vec(&creds).unwrap(),
+        )
+        .unwrap();
+
+        store.migrate_legacy_files();
+
+        assert!(
+            !store.legacy_path("bilibili").exists(),
+            "明文文件应被删除"
+        );
+        assert!(store.enc_path("bilibili").exists(), "应生成加密文件");
+        assert_eq!(store.load("bilibili").unwrap().get("SESSDATA"), Some("zzz"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

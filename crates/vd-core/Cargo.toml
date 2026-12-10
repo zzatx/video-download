@@ -17,3 +17,8 @@ keyring.workspace = true
 dirs.workspace = true
 tracing.workspace = true
 url = "2"
+
+# 凭据本地加密存储（AES-256-GCM）。keyring 仅用于迁移历史凭据。
+aes-gcm = "0.10"
+rand = "0.8"
+sha2 = "0.10"
