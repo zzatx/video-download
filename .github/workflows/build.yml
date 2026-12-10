@@ -25,7 +25,9 @@ jobs:
             os: macos-latest
             target: aarch64-apple-darwin
           - name: macos-x64
-            os: macos-13
+            # Intel runner（macos-13）已被 GitHub 下线，排队永远等不到机器；
+            # 改为在 arm64 runner 上交叉编译 x86_64-apple-darwin（本地已验证可行）。
+            os: macos-latest
             target: x86_64-apple-darwin
           - name: windows-x64
             os: windows-latest
