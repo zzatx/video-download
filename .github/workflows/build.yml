@@ -22,10 +22,10 @@ jobs:
       matrix:
         include:
           # 注意：macos-13 / macos-14 镜像已下线（14 于 2026-11-02 退役），用了会一直排队。
-          # macos-latest 目前指向 macos-26；两个 macOS job 特意分到不同机型池，
-          # 避免同时挤在最新池子里等机器。x64 用 Intel runner 原生构建。
+          # macos-latest 目前指向 macos-26。arm64 用它（实测能拿到机器）；
+          # x64 用 Intel runner 原生构建，与 arm64 分在不同机型池，避免互相挤。
           - name: macos-arm64
-            os: macos-15
+            os: macos-latest
             target: aarch64-apple-darwin
           - name: macos-x64
             os: macos-15-intel
