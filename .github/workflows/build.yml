@@ -21,13 +21,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # 注意：macos-13 / macos-14 镜像已下线（14 于 2026-11-02 退役），用了会一直排队。
+          # macos-latest 目前指向 macos-26；两个 macOS job 特意分到不同机型池，
+          # 避免同时挤在最新池子里等机器。x64 用 Intel runner 原生构建。
           - name: macos-arm64
-            os: macos-latest
+            os: macos-15
             target: aarch64-apple-darwin
           - name: macos-x64
-            # Intel runner（macos-13）已被 GitHub 下线，排队永远等不到机器；
-            # 改为在 arm64 runner 上交叉编译 x86_64-apple-darwin（本地已验证可行）。
-            os: macos-latest
+            os: macos-15-intel
             target: x86_64-apple-darwin
           - name: windows-x64
             os: windows-latest
