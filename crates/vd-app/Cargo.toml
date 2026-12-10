@@ -1,0 +1,33 @@
+[package]
+name = "vd-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "video-download"
+path = "src/main.rs"
+
+[dependencies]
+vd-core.workspace = true
+vd-native.workspace = true
+vd-ytdlp.workspace = true
+
+gpui.workspace = true
+gpui_platform.workspace = true
+
+tokio.workspace = true
+wry.workspace = true
+qrcode.workspace = true
+unicode-segmentation.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+dpi.workspace = true
+raw-window-handle.workspace = true
+
+# Linux 需要显式打开窗口后端。
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }

@@ -1,0 +1,19 @@
+[package]
+name = "vd-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tokio.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+futures-util.workspace = true
+keyring.workspace = true
+dirs.workspace = true
+tracing.workspace = true
+url = "2"

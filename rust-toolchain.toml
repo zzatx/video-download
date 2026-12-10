@@ -1,0 +1,3 @@
+[toolchain]
+# gpui 0.3.0 的宏依赖 1.100 才稳定的 API，低于该版本会编译失败。
+channel = "stable"

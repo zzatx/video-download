@@ -1,0 +1,16 @@
+# Rust
+/target
+**/*.rs.bk
+
+# 内置的 yt-dlp / ffmpeg（体积大，由 scripts/fetch-binaries.sh 下载）
+/resources/bin/*
+
+# 打包产物
+/dist
+
+# WorkBuddy 项目数据
+/.workbuddy
+
+# 系统
+.DS_Store
+Thumbs.db

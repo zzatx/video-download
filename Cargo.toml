@@ -1,0 +1,67 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/vd-core",
+    "crates/vd-native",
+    "crates/vd-ytdlp",
+    "crates/vd-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+vd-core = { path = "crates/vd-core" }
+vd-native = { path = "crates/vd-native" }
+vd-ytdlp = { path = "crates/vd-ytdlp" }
+
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "fs",
+    "process",
+    "io-util",
+    "sync",
+    "time",
+] }
+reqwest = { version = "0.13", features = [
+    "stream",
+    "gzip",
+    "brotli",
+    "json",
+    "query",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+async-trait = "0.1"
+futures-util = "0.3"
+regex = "1"
+keyring = "4"
+dirs = "7"
+md-5 = "0.10"
+qrcode = "0.15"
+unicode-segmentation = "1"
+wry = "0.58"
+dpi = "0.1"
+raw-window-handle = "0.6"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+gpui = "0.3.0"
+
+# 构建期不依赖 Metal Toolchain：着色器改为运行时编译。
+# 去掉 runtime_shaders 需要本机安装 Xcode 的 Metal Toolchain 组件。
+[workspace.dependencies.gpui_platform]
+version = "0.3.0"
+features = ["font-kit", "runtime_shaders"]
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 4
+strip = true

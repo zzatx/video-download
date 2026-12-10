@@ -1,0 +1,17 @@
+[package]
+name = "vd-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+vd-core.workspace = true
+async-trait.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+md-5.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
