@@ -48,13 +48,14 @@ jobs:
           key: ${{ matrix.target }}
 
       # GPUI 的 Linux 后端（wgpu + Wayland/X11）与 wry（WebKitGTK）需要的系统库。
+      # 注意 xkbcommon-x11 单独成包（libxkbcommon-dev 不含 libxkbcommon-x11.so），漏了会在链接阶段报错。
       - name: 安装 Linux 系统依赖
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config build-essential \
-            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
             libfontconfig1-dev libfreetype-dev \
             libvulkan-dev libgl1-mesa-dev libegl1-mesa-dev \
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
